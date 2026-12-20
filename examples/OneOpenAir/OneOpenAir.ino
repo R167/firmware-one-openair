@@ -31,6 +31,7 @@ CC BY-SA 4.0 Attribution-ShareAlike 4.0 International License
 #endif
 
 #include "AgConfigure.h"
+#include "AgHardwareIdentity.h"
 #include "AgSatellites.h"
 #include "AgSchedule.h"
 #include "AgStateMachine.h"
@@ -41,15 +42,18 @@ CC BY-SA 4.0 Attribution-ShareAlike 4.0 International License
 #include "Arduino.h"
 #include "EEPROM.h"
 #include "ESPmDNS.h"
+#include "AgFanController.h"
 #include "Libraries/airgradient-client/src/common.h"
 #include "LocalServer.h"
 #include "MqttClient.h"
 #include "OpenMetrics.h"
+#include "AgSerialCommands.h"
 #include "WebServer.h"
 #include "esp32c3/rom/rtc.h"
 #include <HardwareSerial.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -79,6 +83,7 @@ CC BY-SA 4.0 Attribution-ShareAlike 4.0 International License
 #define SENSOR_PM_UPDATE_INTERVAL 2000                     /** ms */
 #define SENSOR_TEMP_HUM_UPDATE_INTERVAL 6000               /** ms */
 #define DISPLAY_DELAY_SHOW_CONTENT_MS 2000                 /** ms */
+#define BOARD_SELECTION_REBOOT_DELAY_MS 3000               /** ms */
 #define FIRMWARE_CHECK_FOR_UPDATE_MS (60 * 60 * 1000)      /** ms */
 #define TIME_TO_START_POWER_CYCLE_CELLULAR_MODULE (1 * 60) /** minutes */
 #define TIMEOUT_WAIT_FOR_CELLULAR_MODULE_READY (2 * 60)    /** minutes */
@@ -103,7 +108,10 @@ static MqttClient mqttClient(Serial);
 static TaskHandle_t mqttTask = NULL;
 static Configuration configuration(Serial);
 static Measurements measurements(configuration);
+static FanController *fanController = nullptr;
 static AirGradient *ag;
+static AgHardwareIdentity hardwareIdentity;
+static bool oledDetected = false;
 static AgSatellites *satellites = nullptr;
 static OledDisplay oledDisplay(configuration, measurements, Serial);
 static StateMachine stateMachine(oledDisplay, Serial, measurements, configuration);
@@ -116,8 +124,14 @@ static AirgradientClient *agClient;
 
 enum NetworkOption { UseWifi, UseCellular };
 NetworkOption networkOption;
+static TaskHandle_t mainTaskHandle = NULL;
 TaskHandle_t handleNetworkTask = NULL;
+static TaskHandle_t handleSerialTask = NULL;
 static bool firmwareUpdateInProgress = false;
+static bool serialResetRequested = false;
+static void serialCommandHandle(const AgSerialCommands::Request &request, char *response,
+                                size_t size);
+static AgSerialCommands serialCommands(Serial, serialCommandHandle);
 
 static uint32_t factoryBtnPressTime = 0;
 static AgFirmwareMode fwMode = FW_MODE_I_9PSL;
@@ -127,7 +141,7 @@ static int lastCellSignalQuality = 99; // CSQ
 
 // Default value is 0, indicate its not started yet
 // In minutes
-uint32_t agCeClientProblemDetectedTime = 0;
+static std::atomic<uint32_t> agCeClientProblemDetectedTime{0};
 
 SemaphoreHandle_t mutexMeasurementCycleQueue;
 static AirgradientClient::AirgradientPayload measurementPayload;
@@ -144,6 +158,7 @@ static void updateSPS30(SPS30 &sensor, int channel);
 static void sendDataToServer(void);
 static void tempHumUpdate(void);
 static void co2Update(void);
+static void fanControllerUpdate(void);
 static void printMeasurements();
 static void mdnsInit(void);
 static void createMqttTask(void);
@@ -161,10 +176,13 @@ static void newMeasurementCycle();
 static void restartIfCeClientIssueOverTwoHours();
 static void networkSignalCheck();
 static void networkingTask(void *args);
+static void serialCommandTask(void *args);
 static AirgradientClient::PayloadType getClientPayloadType();
 static AirgradientClient::CommonPayload buildCommonPayload(Measurements::Measures &mc);
 static void saveOperatorState();
 static void restoreOperatorState();
+static BoardType getBoardType();
+static void requestBoardSelectionReboot();
 
 AgSchedule dispLedSchedule(DISP_UPDATE_INTERVAL, updateDisplayAndLedBar);
 AgSchedule configSchedule(WIFI_SERVER_CONFIG_SYNC_INTERVAL, configurationUpdateSchedule);
@@ -172,6 +190,7 @@ AgSchedule transmissionSchedule(WIFI_TRANSMISSION_INTERVAL, sendDataToServer);
 AgSchedule measurementSchedule(WIFI_MEASUREMENT_INTERVAL, newMeasurementCycle);
 AgSchedule co2Schedule(SENSOR_CO2_UPDATE_INTERVAL, co2Update);
 AgSchedule pmsSchedule(SENSOR_PM_UPDATE_INTERVAL, updatePm);
+AgSchedule fanControllerSchedule(FAN_CONTROLLER_UPDATE_INTERVAL_MS, fanControllerUpdate);
 AgSchedule tempHumSchedule(SENSOR_TEMP_HUM_UPDATE_INTERVAL, tempHumUpdate);
 AgSchedule tvocSchedule(SENSOR_TVOC_UPDATE_INTERVAL, updateTvoc);
 AgSchedule watchdogFeedSchedule(60000, wdgFeedUpdate);
@@ -183,6 +202,8 @@ void setup() {
   /** Serial for print debug message */
   Serial.begin(115200);
   delay(100); /** For bester show log */
+  mainTaskHandle = xTaskGetCurrentTaskHandle();
+  hardwareIdentity.begin();
 
   // Enable cullular module power board
   pinMode(GPIO_EXPANSION_CARD_POWER, OUTPUT);
@@ -200,15 +221,16 @@ void setup() {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   delay(1000);
 
-  /** Detect board type: ONE_INDOOR has OLED display, Scan the I2C address to
-   * identify board type */
+  /** Detect board type from eFuse, OLED, or persisted model. */
   Wire.beginTransmission(OLED_I2C_ADDR);
-  if (Wire.endTransmission() == 0x00) {
-    ag = new AirGradient(BoardType::ONE_INDOOR);
-  } else {
-    ag = new AirGradient(BoardType::OPEN_AIR_OUTDOOR);
-  }
+  oledDetected = Wire.endTransmission() == 0x00;
+  ag = new AirGradient(getBoardType());
   Serial.println("Detected " + ag->getBoardName());
+  Serial.printf("Board selection: eFuse=%s (0x%02X), OLED=%s, model=%s, "
+                "selected=%s\n",
+                hardwareIdentity.getValueName(), hardwareIdentity.getRawValue(),
+                oledDetected ? "detected" : "not detected",
+                configuration.getModel().c_str(), ag->getBoardName().c_str());
 
   /** Print device ID into log */
   Serial.println("Serial nr: " + ag->deviceId());
@@ -220,6 +242,26 @@ void setup() {
   openMetrics.setAirGradient(ag);
   localServer.setAirGraident(ag);
   measurements.setAirGradient(ag);
+
+  Wire.beginTransmission(FAN_CONTROLLER_I2C_ADDRESS);
+  if (Wire.endTransmission() == 0x00) {
+    Configuration::PpsConfig pps{};
+    configuration.getPpsConfig(pps);
+    fanController = new FanController(Wire);
+    if (fanController != nullptr &&
+        fanController->begin(pps.active, pps.minSpeed, pps.maxSpeed)) {
+      Serial.printf("EMC230x detected at 0x%02X (product 0x%02X)\n", FAN_CONTROLLER_I2C_ADDRESS,
+                    fanController->getProductID());
+      Serial.printf("Initial fan PWM: %u%%\n", fanController->getSpeedPercent());
+    } else {
+      Serial.printf("EMC230x initialization failed at 0x%02X\n", FAN_CONTROLLER_I2C_ADDRESS);
+      delete fanController;
+      fanController = nullptr;
+    }
+  } else {
+    Serial.printf("EMC230x not detected at 0x%02X; fan control disabled\n",
+                  FAN_CONTROLLER_I2C_ADDRESS);
+  }
 
   if (configuration.isSatellitesEnabled()) {
     satellites = new AgSatellites(measurements, configuration);
@@ -262,6 +304,18 @@ void setup() {
 
   // Initialize networking configuration
   if (connectToNetwork) {
+    BaseType_t xReturned =
+        xTaskCreate(serialCommandTask, "SerialCommandTask", 8192, nullptr, 5, &handleSerialTask);
+    if (xReturned == pdPASS) {
+      Serial.onEvent(ARDUINO_HW_CDC_RX_EVENT,
+                     [](void *arg, esp_event_base_t eventBase, int32_t eventId, void *eventData) {
+                       xTaskNotifyGive(handleSerialTask);
+                     });
+      // Process any bytes received before the callback was registered.
+      xTaskNotifyGive(handleSerialTask);
+    } else {
+      Serial.println("Failed to create serial command task");
+    }
     oledDisplay.setText("Initialize", "network...", "");
     initializeNetwork();
     wifiConnector.stopBLE();
@@ -291,7 +345,7 @@ void setup() {
   // Only run network task if monitor is not in offline mode
   if (configuration.isOfflineMode() == false) {
     BaseType_t xReturned =
-        xTaskCreate(networkingTask, "NetworkingTask", 4096, null, 5, &handleNetworkTask);
+        xTaskCreate(networkingTask, "NetworkingTask", 8192, null, 5, &handleNetworkTask);
     if (xReturned == pdPASS) {
       Serial.println("Success create networking task");
     } else {
@@ -323,6 +377,16 @@ void loop() {
     return;
   }
 
+  if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
+    Serial.printf("Rebooting in %u ms to apply hardware board selection\n",
+                  BOARD_SELECTION_REBOOT_DELAY_MS);
+    if (ag->isOne()) {
+      oledDisplay.setText("Hardware changed", "Rebooting...", "");
+    }
+    delay(BOARD_SELECTION_REBOOT_DELAY_MS);
+    esp_restart();
+  }
+
   // Schedule to update display and led
   dispLedSchedule.run();
 
@@ -337,6 +401,9 @@ void loop() {
   if (configuration.hasSensorPMS1 || configuration.hasSensorPMS2 ||
       configuration.hasSensorSPS30_1 || configuration.hasSensorSPS30_2) {
     pmsSchedule.run();
+  }
+  if (fanController != nullptr && fanController->isReady()) {
+    fanControllerSchedule.run();
   }
   if (ag->isOne()) {
     if (configuration.hasSensorSHT) {
@@ -382,6 +449,73 @@ void loop() {
   }
 }
 
+static void serialCommandTask(void *args) {
+  while (1) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    do {
+      serialCommands.run();
+      vTaskDelay(1);
+    } while (Serial.available() > 0);
+  }
+}
+
+static void serialCommandHandle(const AgSerialCommands::Request &request, char *response,
+                                size_t size) {
+  using Command = AgSerialCommands::Command;
+  const char *target = AgSerialCommands::targetName(request.target);
+  float scale = request.scale;
+  float intercept = request.intercept;
+  switch (request.command) {
+  case Command::Help:
+    snprintf(response, size,
+             "OK COMMANDS HELP GET_SERIAL SET_SLR <PM|TEMP|HUM> <scale> <intercept> "
+             "GET_SLR <PM|TEMP|HUM> FACTORY_RESET");
+    return;
+  case Command::GetSerial:
+    snprintf(response, size, "OK SERIAL %s", ag->deviceId().c_str());
+    return;
+  case Command::SetSlr:
+    if (!configuration.setSlrCorrection(target, scale, intercept)) {
+      snprintf(response, size, "ERROR OPERATION_FAILED");
+      return;
+    }
+    break;
+  case Command::GetSlr:
+    if (request.target == AgSerialCommands::Target::PM) {
+      const auto correction = configuration.getPMCorrection();
+      if (correction.algorithm != COR_ALGO_PM_SLR_FACTORY_CALIBRATION &&
+          correction.algorithm != COR_ALGO_PM_SLR_CUSTOM) {
+        snprintf(response, size, "ERROR SLR_NOT_SET");
+        return;
+      }
+      scale = correction.scalingFactor;
+      intercept = correction.intercept;
+    } else {
+      const auto correction = request.target == AgSerialCommands::Target::Temperature
+                                  ? configuration.getTempCorrection()
+                                  : configuration.getHumCorrection();
+      if (correction.algorithm != COR_ALGO_TEMP_HUM_SLR_CUSTOM) {
+        snprintf(response, size, "ERROR SLR_NOT_SET");
+        return;
+      }
+      scale = correction.scalingFactor;
+      intercept = correction.intercept;
+    }
+    break;
+  case Command::FactoryReset: {
+    serialResetRequested = true;
+    const bool success = configuration.resetKeepingCorrections();
+    if (success) {
+      configUpdateHandle();
+    }
+    serialResetRequested = false;
+    snprintf(response, size, success ? "OK RESET" : "ERROR OPERATION_FAILED");
+    return;
+  }
+  }
+  snprintf(response, size, "OK SLR %s %.6f %.6f", target, scale, intercept);
+}
+
 static void co2Update(void) {
   if (!configuration.hasSensorS8) {
     // Device don't have S8 sensor
@@ -393,6 +527,63 @@ static void co2Update(void) {
     measurements.update(Measurements::CO2, value);
   } else {
     measurements.update(Measurements::CO2, utils::getInvalidCO2());
+  }
+}
+
+static bool getCorrectedFanPm25(float &pm25Ugm3) {
+  const float rawPm25Ch1 = measurements.getAverage(Measurements::PM25, 1);
+  const float rawPm25Ch2 = measurements.getAverage(Measurements::PM25, 2);
+
+  float correctedPm25Ch1 = utils::getInvalidPmValue();
+  float correctedPm25Ch2 = utils::getInvalidPmValue();
+
+  if (utils::isValidPm(rawPm25Ch1)) {
+    correctedPm25Ch1 = measurements.getCorrectedPM25(true, 1);
+  }
+  if (utils::isValidPm(rawPm25Ch2)) {
+    correctedPm25Ch2 = measurements.getCorrectedPM25(true, 2);
+  }
+
+  if (utils::isValidPm(correctedPm25Ch1) && utils::isValidPm(correctedPm25Ch2)) {
+    pm25Ugm3 = (correctedPm25Ch1 + correctedPm25Ch2) / 2.0f;
+    return true;
+  }
+  if (utils::isValidPm(correctedPm25Ch1)) {
+    pm25Ugm3 = correctedPm25Ch1;
+    return true;
+  }
+  if (utils::isValidPm(correctedPm25Ch2)) {
+    pm25Ugm3 = correctedPm25Ch2;
+    return true;
+  }
+  return false;
+}
+
+static void fanControllerUpdate(void) {
+  if (fanController == nullptr) {
+    return;
+  }
+
+  float pm25 = 0.0f;
+  const bool hasPm25 = getCorrectedFanPm25(pm25);
+
+  const float co2 = measurements.getAverage(Measurements::CO2);
+  const bool hasCo2 = utils::isValidCO2(co2);
+
+  if (!fanController->update(pm25, hasPm25, co2, hasCo2)) {
+    Serial.println("Failed to update fan PWM");
+    return;
+  }
+
+  const int fanRpm = fanController->getActualRPM();
+  if (fanRpm >= 0) {
+    Serial.printf("Fan PWM: %u%%, RPM=%d, PM2.5=%.1f (%s), CO2=%.1f (%s)\n",
+                  fanController->getSpeedPercent(), fanRpm, pm25, hasPm25 ? "valid" : "invalid",
+                  co2, hasCo2 ? "valid" : "invalid");
+  } else {
+    Serial.printf("Fan PWM: %u%%, RPM=invalid, PM2.5=%.1f (%s), CO2=%.1f (%s)\n",
+                  fanController->getSpeedPercent(), pm25, hasPm25 ? "valid" : "invalid", co2,
+                  hasCo2 ? "valid" : "invalid");
   }
 }
 
@@ -1080,8 +1271,10 @@ static void restoreOperatorState() {
     return;
   }
   uint32_t opId = configuration.getCellOperatorId();
-  if (cellularCard->setOperators(ops.c_str(), opId)) {
-    Serial.printf("Restored operator state: id=%u, list=%s\n", opId, ops.c_str());
+  uint32_t failCount = configuration.getCellOperatorFailCount();
+  if (cellularCard->setOperators(ops.c_str(), opId, failCount)) {
+    Serial.printf("Restored operator state: id=%u, failCount=%u, list=%s\n", opId,
+                  failCount, ops.c_str());
   } else {
     Serial.println("Failed to restore operator state");
   }
@@ -1090,8 +1283,10 @@ static void restoreOperatorState() {
 static void saveOperatorState() {
   String ops = cellularCard->getSerializedOperators().c_str();
   uint32_t opId = cellularCard->getCurrentOperatorId();
-  configuration.setCellOperatorState(ops, opId);
-  Serial.printf("Saved operator state: id=%u, list=%s\n", opId, ops.c_str());
+  uint32_t failCount = cellularCard->getRegistrationFailCount();
+  configuration.setCellOperatorState(ops, opId, failCount);
+  Serial.printf("Saved operator state: id=%u, failCount=%u, list=%s\n", opId,
+                failCount, ops.c_str());
 }
 
 void initializeNetwork() {
@@ -1131,6 +1326,9 @@ void initializeNetwork() {
   agClient->setExtendedPmMeasures(configuration.isExtendedPmMeasuresEnabled());
 
   if (!agClient->begin(ag->deviceId().c_str(), getClientPayloadType())) {
+    if (networkOption == UseCellular) {
+      saveOperatorState();
+    }
     oledDisplay.setText("Client", "initialization", "failed");
     delay(5000);
     oledDisplay.showRebooting();
@@ -1241,23 +1439,32 @@ static void configUpdateHandle() {
     return;
   }
 
+  if (fanController != nullptr && fanController->isReady()) {
+    Configuration::PpsConfig pps{};
+    configuration.getPpsConfig(pps);
+    fanController->setConfig(pps.active, pps.minSpeed, pps.maxSpeed);
+    fanControllerUpdate();
+  }
+
   String mqttUri = configuration.getMqttBrokerUri();
   if (mqttClient.isCurrentUri(mqttUri) == false) {
     mqttClient.end();
     initMqtt();
   }
 
-  String httpDomain = configuration.getHttpDomain();
-  if (httpDomain != "") {
-    Serial.printf("HTTP domain name set to: %s\n", httpDomain.c_str());
-    agClient->setHttpDomain(httpDomain.c_str());
-  } else {
-    // Its empty, set to default
-    Serial.println("HTTP domain name from configuration empty, set to default");
-    agClient->setHttpDomainDefault();
-  }
+  if (agClient != nullptr) {
+    String httpDomain = configuration.getHttpDomain();
+    if (httpDomain != "") {
+      Serial.printf("HTTP domain name set to: %s\n", httpDomain.c_str());
+      agClient->setHttpDomain(httpDomain.c_str());
+    } else {
+      // Its empty, set to default
+      Serial.println("HTTP domain name from configuration empty, set to default");
+      agClient->setHttpDomainDefault();
+    }
 
-  agClient->setExtendedPmMeasures(configuration.isExtendedPmMeasuresEnabled());
+    agClient->setExtendedPmMeasures(configuration.isExtendedPmMeasuresEnabled());
+  }
 
   if (configuration.hasSensorSGP) {
     if (configuration.noxLearnOffsetChanged() || configuration.tvocLearnOffsetChanged()) {
@@ -1322,8 +1529,39 @@ static void configUpdateHandle() {
     }
   }
 
+  if (!serialResetRequested) {
+    requestBoardSelectionReboot();
+  }
+
   // Update display and led bar notification based on updated configuration
   updateDisplayAndLedBar();
+}
+
+static BoardType getBoardType() {
+  return hardwareIdentity.resolve(oledDetected, configuration.getModel());
+}
+
+static void requestBoardSelectionReboot() {
+  if (hardwareIdentity.isProvisioned()) {
+    return;
+  }
+
+  const BoardType boardType = getBoardType();
+  if (boardType == ag->getBoardType()) {
+    return;
+  }
+
+  Serial.printf("Board selection changed: OLED=%s, model=%s, selected=%s\n",
+                oledDetected ? "detected" : "not detected",
+                configuration.getModel().c_str(),
+                boardType == BoardType::ONE_INDOOR ? "ONE_INDOOR"
+                                                   : "OPEN_AIR_OUTDOOR");
+  if (mainTaskHandle == NULL) {
+    Serial.println(
+        "Cannot request board selection reboot: main task unavailable");
+    return;
+  }
+  xTaskNotifyGive(mainTaskHandle);
 }
 
 static void updateDisplayAndLedBar(void) {
@@ -1563,7 +1801,15 @@ void postUsingWifi() {
   int bootCount = measurements.bootCount() + 1;
   measurements.setBootCount(bootCount);
 
-  String payload = measurements.toString(false, fwMode, wifiConnector.RSSI());
+  int fanSpeedPercent = -1;
+  int fanRpm = -1;
+  if (fanController != nullptr && fanController->isReady()) {
+    fanSpeedPercent = fanController->getSpeedPercent();
+    fanRpm = fanController->getActualRPM();
+  }
+
+  String payload =
+      measurements.toString(false, fwMode, wifiConnector.RSSI(), fanSpeedPercent, fanRpm);
   if (agClient->httpPostMeasures(payload.c_str()) == false) {
     Serial.println();
     Serial.println("Online mode and isPostToAirGradient = true");
@@ -1731,8 +1977,11 @@ void networkSignalCheck() {
  * If in 2 hours cellular client still not ready, then restart system
  */
 void restartIfCeClientIssueOverTwoHours() {
-  if (agCeClientProblemDetectedTime > 0 &&
-      (MINUTES() - agCeClientProblemDetectedTime) > TIMEOUT_WAIT_FOR_CELLULAR_MODULE_READY) {
+  // Recovery can clear the timestamp from the network task; use one snapshot.
+  const uint32_t problemDetectedTime =
+      agCeClientProblemDetectedTime.load(std::memory_order_relaxed);
+  if (problemDetectedTime > 0 &&
+      (MINUTES() - problemDetectedTime) > TIMEOUT_WAIT_FOR_CELLULAR_MODULE_READY) {
     // Give up wait
     Serial.println("Rebooting because CE client issues for 2 hours detected");
     int i = 3;
@@ -1786,8 +2035,8 @@ void networkingTask(void *args) {
     } else if (networkOption == UseCellular) {
       if (agClient->isClientReady() == false) {
         // Start time if value still default
-        if (agCeClientProblemDetectedTime == 0) {
-          agCeClientProblemDetectedTime = MINUTES();
+        if (agCeClientProblemDetectedTime.load(std::memory_order_relaxed) == 0) {
+          agCeClientProblemDetectedTime.store(MINUTES(), std::memory_order_relaxed);
         }
 
         // Enable at command debug
@@ -1799,7 +2048,7 @@ void networkingTask(void *args) {
 
         // Power cycling cellular module due to network issues for more than 1 hour
         bool resetModule = true;
-        if ((MINUTES() - agCeClientProblemDetectedTime) >
+        if ((MINUTES() - agCeClientProblemDetectedTime.load(std::memory_order_relaxed)) >
             TIME_TO_START_POWER_CYCLE_CELLULAR_MODULE) {
           Serial.println("The CE client hasn't recovered in more than 1 hour, "
                          "performing a power cycle");
@@ -1821,7 +2070,7 @@ void networkingTask(void *args) {
 
         // Client is ready
         saveOperatorState();
-        agCeClientProblemDetectedTime = 0; // reset to default
+        agCeClientProblemDetectedTime.store(0, std::memory_order_relaxed); // reset to default
         agSerial->setDebug(false);         // disable at command debug
       }
     }

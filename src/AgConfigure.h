@@ -11,6 +11,12 @@
 
 class Configuration : public PrintLog {
 public:
+  struct PpsConfig {
+    uint8_t minSpeed;
+    uint8_t maxSpeed;
+    bool active;
+  };
+
   struct PMCorrection {
     PMCorrectionAlgorithm algorithm;
     float intercept;
@@ -55,10 +61,11 @@ private:
   bool updateTempHumCorrection(JSONVar &json, TempHumCorrection &target,
                                const char *correctionName);
   bool updateSatellites(JSONVar &json);
+  bool updatePps(JSONVar &json);
   void emptySatellites();
-  void saveConfig(void);
+  bool saveConfig(void);
   void loadConfig(void);
-  void defaultConfig(void);
+  void defaultConfig(bool persist = true);
   void printConfig(void);
   String jsonTypeInvalidMessage(String name, String type);
   String jsonValueInvalidMessage(String name, String value);
@@ -104,6 +111,8 @@ public:
   bool isCo2CalibrationRequested(void);
   bool isLedBarTestRequested(void);
   void reset(void);
+  bool resetKeepingCorrections(void);
+  bool setSlrCorrection(const char *target, float scale, float intercept);
   String getModel(void);
   bool isUpdated(void);
   bool isCommandRequested(void);
@@ -136,9 +145,13 @@ public:
   bool isSatellitesChanged(void);
   bool isSatellitesEnabled(void);
   const String *getSatellites() const;
+  // Returns false when PPS is absent, leaving config unchanged.
+  bool getPpsConfig(PpsConfig &config);
   String getCellOperators(void);
   uint32_t getCellOperatorId(void);
-  void setCellOperatorState(const String &operators, uint32_t operatorId);
+  uint32_t getCellOperatorFailCount(void);
+  void setCellOperatorState(const String &operators, uint32_t operatorId,
+                            uint32_t failCount = 0);
 
 private:
   ConfigurationUpdatedCallback_t _callback;
